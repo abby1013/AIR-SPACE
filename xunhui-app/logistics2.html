@@ -167,7 +167,7 @@ tbody tr:nth-child(even){background:#fafbfc}
  border:1px solid var(--line);color:var(--ink2);font-weight:600;cursor:pointer}
 .mini-tr{height:6px;background:var(--line);border-radius:100px;overflow:hidden;min-width:70px}
 .mini-tf{height:100%;background:var(--ok);border-radius:100px}
-.gantt{position:relative;height:22px;background:var(--soft);border-radius:5px;min-width:220px}
+.gantt{position:relative;height:22px;background:var(--soft);border-radius:5px;min-width:220px;overflow:hidden}
 .gantt i{position:absolute;top:0;height:100%;border-radius:4px;display:block}
 .gantt i.p{background:#cfd6de}
 .gantt i.a{background:var(--brand);opacity:.9;height:60%;top:20%}
@@ -189,6 +189,12 @@ let M = {"tasks":[["CH","撤貨抓貨","AB"],["QK","跨區&區內勻貨","AB"],[
 let MSRC = {from:'內建', at:null, err:null};
 
 /* ── 設定 ─────────────────────────────────────────────── */
+/* ══ 程式版本 ══════════════════════════════════════════════
+   每次改版都會變。開啟時會跟伺服器上的版本比對，不一樣就自動
+   換成新版 —— 這樣手機再也不會卡在舊版程式（時間錯、寫入失敗
+   的根源都是這個）。不用再手動加 ?v= 或清瀏覽器資料。        */
+const APP_VER = '2.0.0';
+
 const CFG = {
   toleranceMin: 10,      // 準時容差
   overdueMin: 15,        // 逾時判定
@@ -259,7 +265,7 @@ const DB = {
     return id;
   },
 
-  cb: {}, cbn: 0,
+  cb: {}, cbn: 0, dead: [],
   /** 排入雲端寫入佇列，立即嘗試送出；失敗留在佇列，下次自動重送
    *  onOk(res) 會拿到伺服器回應（含 serverTime），用來覆寫本機暫記的時間 */
   post(payload, onOk){
@@ -274,28 +280,48 @@ const DB = {
   async flush(){
     if(this.mode!=='sheets' || this.sending || !this.queue.length) return;
     this.sending = true;
+    let netDown = false;
     try{
-      while(this.queue.length){
+      // 每輪最多處理 40 筆，避免一次占住太久；剩下的下一輪繼續
+      for(let n=0; n<40 && this.queue.length; n++){
         const item = this.queue[0];
-        // 不設 Content-Type，讓瀏覽器送 text/plain，避開 Apps Script 的 CORS preflight
-        const r = await fetch(apiUrl(), { method:'POST', body: JSON.stringify(item) });
-        const j = await readJson(r);
-        if(!j || j.ok===false) throw new Error((j&&j.error)||'伺服器回傳失敗');
-        syncClock(j.server);
-        if(item._cb && this.cb[item._cb]){
-          try{ this.cb[item._cb](j); }catch(err){}
-          delete this.cb[item._cb];
+        try{
+          // 不設 Content-Type，讓瀏覽器送 text/plain，避開 Apps Script 的 CORS preflight
+          const r = await fetch(apiUrl(), { method:'POST', body: JSON.stringify(item) });
+          const j = await readJson(r);
+          if(!j || j.ok===false) throw new Error((j&&j.error)||'伺服器回傳失敗');
+          syncClock(j.server);
+          if(item._cb && this.cb[item._cb]){
+            try{ this.cb[item._cb](j); }catch(err){}
+            delete this.cb[item._cb];
+          }
+          this.queue.shift(); this.saveQ();
+          this.lastOk = new Date(); this.lastErr = null;
+        }catch(e){
+          const msg = String(e && e.message ? e.message : e);
+          this.lastErr = msg;
+          item._try = (item._try||0) + 1;
+          // 連線類錯誤 → 整批留著等網路恢復，不要重試到爆
+          if(/Failed to fetch|NetworkError|網路|Load failed|後端網址|要求登入/i.test(msg)){ netDown = true; break; }
+          // 這一筆有問題 → 不要卡住後面的資料
+          this.queue.shift();
+          if(item._try >= 5){                // 連續失敗 5 次 → 移到「無法送出」區
+            this.dead.push(item);
+            if(this.dead.length > 200) this.dead.splice(0, this.dead.length-200);
+          }else{
+            this.queue.push(item);           // 先排到隊尾，稍後再試
+          }
+          this.saveQ();
         }
-        this.queue.shift(); this.saveQ();
-        this.lastOk = new Date(); this.lastErr = null;
       }
-    }catch(e){
-      this.lastErr = String(e && e.message ? e.message : e);
     }finally{
       this.sending = false;
+      if(netDown) this.lastErr = this.lastErr || '離線中，恢復後會自動補送';
       syncBadge();
     }
   },
+  /** 手動清空佇列（資料已在試算表、或確定不要了才用）*/
+  clearQueue(){ this.queue=[]; this.dead=[]; this.saveQ(); syncBadge(); },
 
   reset(){
     this.d={days:{},ident:null,ver:1}; this.queue=[];
@@ -307,9 +333,24 @@ const DB = {
 function syncStatus(){
   if(DB.mode!=='sheets') return {k:'local', t:'本機模式'};
   if(DB.queue.length) return {k:'wait', t:'待同步 '+DB.queue.length+' 筆'};
+  if(DB.dead.length)  return {k:'err',  t:'送不出 '+DB.dead.length+' 筆'};
   if(DB.lastErr)      return {k:'err',  t:'同步失敗'};
   if(DB.lastOk)       return {k:'ok',   t:'已同步'};
   return {k:'idle', t:'雲端模式'};
+}
+/** 點同步徽章 → 看清楚到底卡在哪，而不是只看到一個數字 */
+function syncInfo(){
+  const q=DB.queue.length, d=DB.dead.length;
+  let m='同步狀態\n\n';
+  m+='程式版本：'+APP_VER+'\n';
+  m+='資料模式：'+(DB.mode==='sheets'?'Google Sheets 雲端':'本機')+'\n';
+  m+='待同步：'+q+' 筆\n';
+  if(d) m+='送不出：'+d+' 筆（已跳過，不擋後面的資料）\n';
+  if(DB.lastOk) m+='最後成功：'+hmOf(DB.lastOk)+'\n';
+  if(DB.lastErr) m+='\n錯誤訊息：\n'+DB.lastErr+'\n';
+  if(q||d) m+='\n按「確定」立即重送。若要清空佇列請到管理端 → 排程與人員。';
+  if(typeof alert==='function') alert(m);
+  DB.flush();
 }
 function syncBadge(){
   const el = document.getElementById('syncBadge');
@@ -832,7 +873,7 @@ function shellDay(drv,day,c,inner){
   return `<div class="app">
     <div class="bar"><button class="back" onclick="go('home')">‹</button>
       <div class="ttl">${esc(drv.name)}<div class="sub">${esc(day.routeName||RTE[drv.route].name)} · ${ST.date} 週${WD[dowOf(ST.date)]}</div></div>
-      <span id="syncBadge" class="sync ${syncStatus().k}">${syncStatus().t}</span>
+      <span id="syncBadge" class="sync ${syncStatus().k}" onclick="syncInfo()" style="cursor:pointer">${syncStatus().t}</span>
       <button class="act" onclick="go('home')">切換</button></div>
     <div class="prog">
       <div class="row"><div><div class="big">${c.pct}<span style="font-size:16px">%</span></div><div class="lb">今日完成度</div></div>
@@ -1138,16 +1179,24 @@ function tabBoard(){
 function ganttOf(day){
   const st=day.stops.filter(s=>s.type!=='TRAVEL');
   if(!st.length) return '—';
-  const a=toMin(day.stops[0].arrive), b=toMin(day.stops[day.stops.length-1].leave), span=b-a||1;
-  const bars=day.stops.map(s=>{
-    const x=(toMin(s.arrive)-a)/span*100, w=Math.max((toMin(s.leave)-toMin(s.arrive))/span*100,1.2);
-    return `<i class="p" style="left:${x}%;width:${w}%"></i>`;
-  }).join('')+day.stops.filter(s=>s.inAt).map(s=>{
-    const e=s.outAt||nowHM();
-    const x=(toMin(s.inAt)-a)/span*100, w=Math.max((toMin(e)-toMin(s.inAt))/span*100,1.2);
-    return `<i class="a" style="left:${Math.max(0,Math.min(100,x))}%;width:${Math.min(w,100)}%"></i>`;
+  const a=toMin(day.stops[0].arrive), b=toMin(day.stops[day.stops.length-1].leave), span=(b-a)||1;
+  /** 一律夾在 0~100% 之內，並確保 left+width 不超過 100 —— 否則會溢出到隔壁欄位 */
+  const bar=(cls,from,to)=>{
+    if(!isFinite(from)||!isFinite(to)) return '';
+    let x=(from-a)/span*100;
+    let w=(to-from)/span*100;
+    if(!isFinite(x)||!isFinite(w)) return '';
+    if(x>100 || x+w<0) return '';                    // 完全在範圍外就不畫
+    if(x<0){ w+=x; x=0; }                            // 提早開工：從 0 起算
+    w=Math.max(0.8, Math.min(w, 100-x));             // 夾住右邊界
+    return `<i class="${cls}" style="left:${x.toFixed(2)}%;width:${w.toFixed(2)}%"></i>`;
+  };
+  const plan=day.stops.map(s=>bar('p',toMin(s.arrive),toMin(s.leave))).join('');
+  const real=day.stops.filter(s=>s.inAt).map(s=>{
+    const end=s.outAt||nowHM();
+    return bar('a',toMin(s.inAt),Math.max(toMin(end),toMin(s.inAt)+1));
   }).join('');
-  return `<div class="gantt">${bars}</div>`;
+  return `<div class="gantt">${plan}${real}</div>`;
 }
 
 function weekOf(dateStr){
@@ -1347,7 +1396,19 @@ function tabMaster(){
           :`<span style="color:var(--ok)">目前狀態：主檔來源 ${esc(MSRC.from)}${SRV.api?' · 後端版本 '+esc(SRV.api):''}</span>`}
       </div>
       <div style="font-size:11.5px;color:var(--ink3);margin-top:7px">
-        網址存在這台裝置上。改網址不用重出 HTML，但每台裝置要各自設定一次（或由我重出內建網址的版本）。</div>
+        網址存在這台裝置上。改網址不用重出 HTML，但每台裝置要各自設定一次。</div>
+    </div>
+    <div class="secttl">這台裝置的狀態</div>
+    <div class="note" style="background:var(--soft);border-color:var(--line);color:var(--ink2)">
+      <div style="font-size:13px">程式版本 <b>${APP_VER}</b>　·　待同步 <b>${DB.queue.length}</b> 筆${DB.dead.length?`　·　<b style="color:var(--bad)">送不出 ${DB.dead.length} 筆</b>`:''}</div>
+      ${DB.lastErr?`<div style="font-size:12px;color:var(--bad);margin-top:5px">最後錯誤：${esc(DB.lastErr)}</div>`:''}
+      <div style="display:flex;gap:8px;margin-top:9px;flex-wrap:wrap">
+        <button class="btn" onclick="DB.flush();setTimeout(render,1200)">立即重送</button>
+        ${(DB.queue.length||DB.dead.length)?`<button class="btn" onclick="if(confirm('確定清空待同步佇列？\n\n只有在確認資料已經在試算表裡、或這些紀錄不要了才清。清掉無法復原。'))(DB.clearQueue(),render())">清空佇列</button>`:''}
+        <button class="btn" onclick="location.replace(location.pathname+'?v='+Date.now())">強制更新程式</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--ink3);margin-top:7px">
+        程式版本不一致是「手機時間錯、資料傳不上去」最常見的原因。這一版開啟時會自動比對並更新，若仍有疑慮可按「強制更新程式」。</div>
     </div>`;
   const open = CFG.sheetUrl
     ? `<a class="btn btn-go" style="text-decoration:none" href="${CFG.sheetUrl}" target="_blank">開啟 Google 試算表</a>`
@@ -1446,9 +1507,26 @@ setInterval(()=>{
 }, 30000);
 
 /* ── 啟動 ── */
+/** 開啟時比對伺服器上的程式版本，發現新版就自動換掉 */
+async function selfUpdate(){
+  try{
+    let tried=0;
+    try{ tried = +(sessionStorage.getItem('av_try')||0); }catch(e){}
+    if(tried>=2) return false;                       // 最多自動換兩次，避免無限重整
+    const r = await fetch(location.pathname+'?cb='+Date.now(), {cache:'no-store'});
+    const txt = await r.text();
+    const m = txt.match(/APP_VER\s*=\s*'([0-9.]+)'/);
+    if(!m || m[1]===APP_VER) return false;
+    try{ sessionStorage.setItem('av_try', tried+1); }catch(e){}
+    location.replace(location.pathname+'?v='+m[1]+'-'+Date.now());
+    return true;
+  }catch(e){ return false; }
+}
+
 (async function boot(){
   DB.load();
   render();                       // 先用內建主檔畫面，避免白屏
+  if(await selfUpdate()) return;  // 有新版就自動換掉，不再往下跑
   if(DB.mode==='sheets'){
     await loadMaster();           // 再用試算表主檔覆蓋
     DB.flush();
